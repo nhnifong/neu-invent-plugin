@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neu-invent-plugin"
+version = "0.1.0"
+description = "Build order tooling for InvenTree"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.entry-points."inventree_plugins"]
+NeuBuildToolsPlugin = "neu_invent_plugin.core:NeuBuildToolsPlugin"
+
+[tool.setuptools.packages.find]
+include = ["neu_invent_plugin*"]
