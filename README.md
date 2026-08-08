@@ -5,10 +5,81 @@ via docker compose in `~/nate-inventree`).
 
 ## What it does
 
-`NeuBuildToolsPlugin` (slug `neu-build-tools`) makes **Complete Build Order** a
-one-click operation when build outputs are still in production.
+`NeuBuildToolsPlugin` (slug `neu-build-tools`) does two things:
 
-Stock InvenTree refuses to close such an order: the dialog fails with
+1. adds a **Build Planner** panel to assembly part pages, with a truthful
+   multi-level "can build" figure and a shortfall list
+2. makes **Complete Build Order** a one-click operation when build outputs are
+   still in production
+
+## 1. Build Planner panel
+
+A **Build Planner** tab appears on any part with a BOM. It shows the whole
+multi-level BOM in one tree, with the *same columns at every level*, plus a
+"buy or print" list for a chosen build quantity.
+
+### Why the stock "Can Build" column misleads
+
+Core computes that column in `part/filters.py::annotate_bom_item_can_build` as
+
+```
+can_build = (available_stock + variants + substitutes - setup_quantity)
+            / (line_quantity × (1 + attrition))
+```
+
+It is **stock-only**. Two consequences:
+
+- **It never recurses.** A sub-assembly you could build four of reads as `0`
+  (in red) if none are finished on the shelf. On a deep BOM this makes almost
+  every intermediate assembly look like a blocker.
+- **It double-counts shared parts.** Each line is evaluated against full stock
+  independently, so a component consumed by two different sub-assemblies is
+  counted against the same stock twice. The BOM therefore looks more buildable
+  than it is.
+
+The panel's **Can build** column is the *deep* figure: the largest quantity
+producible from everything reachable through the BOM, netting every part
+against a single shared stock pool so nothing is spent twice. Where it differs
+from the stock-only number, core's figure is shown after it in brackets.
+
+It is computed by binary search over a full netted explosion rather than as a
+per-line minimum, because a per-line minimum cannot see two branches competing
+for the same component.
+
+### Why it is a panel and not the BOM tab
+
+The expanded sub-BOM in the stock BOM tab is a separate frontend component,
+`BomSubassemblyTable.tsx`. It hard-codes exactly four columns (part, IPN,
+reference, quantity) and passes `enableColumnSwitching: false`. There is no
+setting that adds a column, and a plugin cannot change core React components —
+only a frontend fork could. So the planner is a panel alongside the BOM tab.
+
+Note that the data was never the problem: the API already returns `can_build`
+on those rows, because the annotation is applied to every BOM queryset. The
+component simply does not render it.
+
+### Controls
+
+- **Plan for N units** — recomputes the shortfall list for any target quantity.
+- **Count stock on order** — treat quantities already on a purchase order as
+  though they were in stock. Off answers "can I build this today", on answers
+  "do I need to order anything".
+
+### How the data gets there
+
+`bom_graph.build_graph()` walks the BOM once and serialises every reachable
+part with its stock position into the panel context (~60 KB / 128 parts for
+Stringman). All netting happens in the browser, so the quantity control is
+instant. This deliberately avoids `UrlsMixin`, which would require the global
+`ENABLE_PLUGINS_URL` setting to be turned on.
+
+The panel is plain DOM, not React, so it needs no build step — it is served
+straight from `static/bom_planner.js`.
+
+## 2. One-click build order completion
+
+Stock InvenTree refuses to close a build order whose outputs are still in
+production: the dialog fails with
 *"Build order has incomplete outputs"* and there is no checkbox to override it.
 With this plugin, the dialog's checkbox reads **"Make all remaining build
 outputs complete"** and is ticked by default. With it ticked, completing the
@@ -34,10 +105,11 @@ Settings → Plugins → NEU Build Tools:
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `AUTO_COMPLETE_OUTPUTS` | on | Master switch. Turn it off to restore stock InvenTree behaviour exactly. |
+| `ENABLE_BUILD_PLANNER` | on | Show the Build Planner panel on assembly part pages. |
+| `AUTO_COMPLETE_OUTPUTS` | on | Master switch for the build-completion patch. Turn it off to restore stock InvenTree behaviour exactly. |
 | `PRODUCE_REMAINING_QUANTITY` | on | Step 2 above. Turn it off to complete only the outputs that already exist, and allow orders to close short of their full quantity. |
 
-## How it works (and the caveat)
+### How it works (and the caveat)
 
 The Complete Build Order dialog is rendered by the React frontend, which
 hard-codes the list of fields it displays (`accept_overallocated`,
@@ -92,8 +164,9 @@ cd ~/nate-inventree
 docker compose restart inventree-server inventree-worker
 ```
 
-If a future feature adds files under a `static/` directory, also re-collect
-them (Caddy serves them from `inventree-data/static/plugins/<slug>/`):
+Whenever `neu_invent_plugin/static/` changes (e.g. `bom_planner.js`), also
+re-collect it after the restart — Caddy serves it from
+`inventree-data/static/plugins/<slug>/`:
 
 ```bash
 docker exec -w /home/inventree/src/backend/InvenTree inventree-server \
@@ -105,7 +178,10 @@ docker exec -w /home/inventree/src/backend/InvenTree inventree-server \
 - UI plugin features (panels, dashboard items, primary actions) are gated
   behind the global setting **Settings → Plugin Settings → Enable interface
   integration** (`ENABLE_PLUGINS_INTERFACE`), which is off by default. It is
-  currently on, though this plugin no longer needs it.
+  currently on, and the Build Planner panel **requires** it — turning it off
+  hides the panel. The build-completion patch is unaffected either way.
+- `ENABLE_PLUGINS_URL` is off, and nothing here needs it: the panel receives
+  its data through the panel context rather than a plugin URL.
 - `pyproject.toml` declares the `inventree_plugins` entry point, so the same
   code can instead be installed with pip (`pip install .`) if the bind-mount
   approach is later dropped.
