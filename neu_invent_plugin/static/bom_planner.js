@@ -19,6 +19,31 @@
  *
  * The whole BOM graph arrives once in the panel context (see bom_graph.py);
  * all netting happens here so the quantity control responds instantly.
+ *
+ * Supply model
+ * ------------
+ *
+ * A part's supply is assembled from up to three sources:
+ *
+ *   free stock          part.available  - core's available_stock, which already
+ *                                         has build and sales allocations taken off
+ * + reserved stock      part.allocated_builds - physically on the shelf, but
+ *                                         committed to an active build order
+ * + on order            part.on_order   - inbound on a purchase order
+ *
+ * Stock reserved by a build order is counted by default. Without it a component
+ * held by an open build order reads as though it does not exist, and the
+ * assembly it belongs to reads as unbuildable - even though every piece is
+ * sitting on the shelf and the only obstacle is finishing (or unwinding) that
+ * order.
+ *
+ * What is deliberately *not* counted is `in_production`: the output an active
+ * build order has yet to deliver. Counting both would double count, because a
+ * build order's future output is exactly what its reserved inputs turn into.
+ * Reserved stock is the more useful of the two to count, since it is what
+ * blocks the plan; in-production quantities are surfaced as a notice instead,
+ * so an order already covering the target is visible rather than silently
+ * netted away.
  */
 
 const EPS = 1e-6;
@@ -37,6 +62,17 @@ function lineQuantity(line, count) {
 }
 
 /**
+ * Total supply of a part under the current options. See the supply model note
+ * at the top of this file for why `in_production` is excluded.
+ */
+export function supplyOf(part, opts) {
+  const options = opts || {};
+  return part.available
+    + (options.countReserved === false ? 0 : (part.allocated_builds || 0))
+    + (options.includeOnOrder ? (part.on_order || 0) : 0);
+}
+
+/**
  * Explode `qty` of `rootPk` against a shared stock pool.
  *
  * The pool is the important part: each part is drawn down once, globally, so a
@@ -46,7 +82,6 @@ function lineQuantity(line, count) {
  */
 export function explode(graph, rootPk, qty, opts) {
   const options = opts || {};
-  const includeOnOrder = !!options.includeOnOrder;
   const ignoreRootStock = !!options.ignoreRootStock;
 
   const pool = {};
@@ -62,7 +97,7 @@ export function explode(graph, rootPk, qty, opts) {
       } else if (ignoreRootStock && pk === rootPk) {
         pool[pk] = 0;
       } else {
-        pool[pk] = part.available + (includeOnOrder ? part.on_order : 0);
+        pool[pk] = supplyOf(part, options);
       }
     }
     return pool[pk];
@@ -112,7 +147,9 @@ function isSatisfiable(graph, pk, qty, opts) {
  * cannot see that two branches compete for the same shared component.
  */
 export function maxBuildable(graph, pk, opts, cache) {
-  const key = pk + (opts && opts.includeOnOrder ? ':o' : '');
+  const key = pk
+    + (opts && opts.includeOnOrder ? ':o' : '')
+    + (opts && opts.countReserved === false ? '' : ':r');
   if (cache && key in cache) return cache[key];
 
   const options = Object.assign({}, opts, { ignoreRootStock: true });
@@ -234,6 +271,11 @@ const STYLES = `
   border: 1px solid color-mix(in srgb, currentColor 30%, transparent); opacity: 0.8;
 }
 .neu-bp section { margin-bottom: 1.25rem; }
+.neu-bp .neu-notice {
+  padding: 0.5rem 0.75rem; margin-bottom: 0.85rem; border-radius: 6px;
+  border-left: 3px solid #e8590c;
+  background: color-mix(in srgb, #e8590c 8%, transparent);
+}
 `;
 
 /* ------------------------------------------------------------------ *
@@ -256,6 +298,7 @@ export function renderBuildPlanner(target, ctx) {
   const state = {
     quantity: 1,
     includeOnOrder: true,
+    countReserved: true,
     expanded: new Set([graph.root]),
   };
 
@@ -264,11 +307,13 @@ export function renderBuildPlanner(target, ctx) {
   root.appendChild(el('style', null, STYLES));
 
   const controls = el('div', { class: 'neu-controls' });
+  const notice = el('div');
   const cards = el('div', { class: 'neu-cards' });
   const shortfallBox = el('section');
   const treeBox = el('section');
 
   root.appendChild(controls);
+  root.appendChild(notice);
   root.appendChild(cards);
   root.appendChild(shortfallBox);
   root.appendChild(treeBox);
@@ -315,16 +360,82 @@ export function renderBuildPlanner(target, ctx) {
       }, String(n)));
     }
 
-    const toggle = el('input', { type: 'checkbox' });
-    toggle.checked = state.includeOnOrder;
-    toggle.addEventListener('change', () => {
-      state.includeOnOrder = toggle.checked;
+    const onOrder = el('input', { type: 'checkbox' });
+    onOrder.checked = state.includeOnOrder;
+    onOrder.addEventListener('change', () => {
+      state.includeOnOrder = onOrder.checked;
       refresh();
     });
 
     controls.appendChild(el('label', {
       title: 'Treat quantities already on a purchase order as though they were in stock',
-    }, [toggle, 'Count stock on order']));
+    }, [onOrder, 'Count stock on order']));
+
+    const reserved = el('input', { type: 'checkbox' });
+    reserved.checked = state.countReserved;
+    reserved.addEventListener('change', () => {
+      state.countReserved = reserved.checked;
+      refresh();
+    });
+
+    controls.appendChild(el('label', {
+      title: 'Count stock that is physically in stock but allocated to an active build '
+        + 'order. Untick to see what can be built without disturbing those orders.',
+    }, [reserved, 'Count stock reserved by build orders']));
+  }
+
+  /* ---------------- active build order notice ---------------- */
+
+  function buildNotice() {
+    notice.innerHTML = '';
+
+    const rootPart = graph.parts[graph.root];
+    const producing = rootPart.produced_by || [];
+
+    // Every part in the BOM whose stock is tied up by an active build order.
+    const reserved = Object.values(graph.parts)
+      .filter((part) => (part.allocated_builds || 0) > EPS);
+
+    if (producing.length === 0 && reserved.length === 0) return;
+
+    const bits = [];
+
+    if (producing.length > 0) {
+      const total = producing.reduce((sum, b) => sum + b.quantity, 0);
+      bits.push(el('div', null, [
+        el('strong', null, `${fmt(total)} already in production`),
+        ' on ',
+        ...producing.map((b, i) => el('span', null, [
+          i > 0 ? ', ' : '',
+          el('a', {
+            class: 'neu-link',
+            href: `/web/manufacturing/build-order/${b.pk}`,
+            onClick: (event) => {
+              if (ctx.navigate) {
+                event.preventDefault();
+                ctx.navigate(`/manufacturing/build-order/${b.pk}`);
+              }
+            },
+          }, b.reference),
+        ])),
+        '. The figures below are for units built ',
+        el('em', null, 'in addition'),
+        ' to that.',
+      ]));
+    }
+
+    if (reserved.length > 0) {
+      const names = reserved.slice(0, 4).map((p) => p.name).join(', ');
+      const more = reserved.length > 4 ? ` and ${reserved.length - 4} more` : '';
+      bits.push(el('div', { style: 'margin-top: 0.25rem;' }, [
+        `${reserved.length} part(s) reserved by active build orders (${names}${more}). `,
+        state.countReserved
+          ? 'These are counted as available - untick above to exclude them.'
+          : 'These are excluded - tick "Count stock reserved by build orders" to include them.',
+      ]));
+    }
+
+    notice.appendChild(el('div', { class: 'neu-notice' }, bits));
   }
 
   /* ---------------- summary ---------------- */
@@ -359,6 +470,18 @@ export function renderBuildPlanner(target, ctx) {
       'Finished units of this part already on the shelf.',
     ));
 
+    const inProduction = rootPart.in_production || 0;
+
+    if (inProduction > EPS) {
+      cards.appendChild(card(
+        fmt(inProduction),
+        'In production',
+        'neu-warn',
+        'Outstanding quantity on active build orders for this part. Not counted '
+        + 'towards the figures above, which are for additional units.',
+      ));
+    }
+
     cards.appendChild(card(
       fmt(Object.keys(result.build).length),
       'Sub-assemblies to build',
@@ -372,6 +495,25 @@ export function renderBuildPlanner(target, ctx) {
       shortCount > 0 ? 'neu-warn' : 'neu-ok',
       `Distinct parts short of the ${state.quantity}-unit target.`,
     ));
+  }
+
+  /**
+   * Cell showing how much of a part is tied up by active build orders, naming
+   * them. Struck through when the toggle is excluding that stock, so it is
+   * clear the number is being ignored rather than counted.
+   */
+  function reservedCell(part) {
+    const quantity = part.allocated_builds || 0;
+
+    if (quantity <= EPS) return el('td', { class: 'neu-muted' }, '-');
+
+    const refs = (part.allocated_to || []).map((b) => b.reference).join(', ');
+
+    return el('td', {
+      class: state.countReserved ? 'neu-warn' : 'neu-muted',
+      style: state.countReserved ? '' : 'text-decoration: line-through;',
+      title: refs ? `Allocated to ${refs}` : '',
+    }, fmt(quantity));
   }
 
   /* ---------------- shortfall list ---------------- */
@@ -406,6 +548,7 @@ export function renderBuildPlanner(target, ctx) {
       el('td', { class: 'neu-l neu-muted' }, entry.part.ipn),
       el('td', { class: 'neu-short' }, fmt(entry.qty)),
       el('td', null, fmt(entry.part.in_stock)),
+      reservedCell(entry.part),
       el('td', null, fmt(entry.part.on_order)),
       el('td', { class: 'neu-l neu-muted' },
         entry.part.suppliers.map((s) => s.supplier).join(', ') || '-'),
@@ -417,6 +560,7 @@ export function renderBuildPlanner(target, ctx) {
         el('th', { class: 'neu-l' }, 'IPN'),
         el('th', null, 'Shortfall'),
         el('th', null, 'In stock'),
+        el('th', { title: 'In stock but allocated to an active build order' }, 'Reserved'),
         el('th', null, 'On order'),
         el('th', { class: 'neu-l' }, 'Supplier'),
       ])),
@@ -448,7 +592,7 @@ export function renderBuildPlanner(target, ctx) {
 
       const deep = isAssembly ? maxBuildable(graph, pk, opts, cache) : null;
       const stockOnly = line ? coreCanBuild(graph, line) : part.available;
-      const supply = part.available + (state.includeOnOrder ? part.on_order : 0);
+      const supply = supplyOf(part, opts);
       const shortfall = Math.max(0, count - supply);
 
       const twisty = el('span', {
@@ -490,6 +634,7 @@ export function renderBuildPlanner(target, ctx) {
         el('td', null, line ? fmt(line.quantity) : '-'),
         el('td', null, fmt(count)),
         el('td', null, fmt(part.available)),
+        reservedCell(part),
         el('td', { class: part.on_order > 0 ? 'neu-ok' : 'neu-muted' }, fmt(part.on_order)),
         canBuildCell,
         el('td', { class: shortfall > EPS ? 'neu-short' : 'neu-muted' },
@@ -516,6 +661,7 @@ export function renderBuildPlanner(target, ctx) {
         el('th', null, 'Per'),
         el('th', null, 'Required'),
         el('th', null, 'Available'),
+        el('th', { title: 'In stock but allocated to an active build order' }, 'Reserved'),
         el('th', null, 'On order'),
         el('th', null, 'Can build'),
         el('th', null, 'Short'),
@@ -529,14 +675,16 @@ export function renderBuildPlanner(target, ctx) {
   /* ---------------- refresh ---------------- */
 
   function refresh() {
-    const opts = { includeOnOrder: state.includeOnOrder };
-    const cache = {};
-    const result = explode(graph, graph.root, state.quantity, {
+    const opts = {
       includeOnOrder: state.includeOnOrder,
-      ignoreRootStock: true,
-    });
+      countReserved: state.countReserved,
+    };
+    const cache = {};
+    const result = explode(graph, graph.root, state.quantity,
+      Object.assign({ ignoreRootStock: true }, opts));
 
     buildControls();
+    buildNotice();
     buildCards(cache, opts, result);
     buildShortfall(result);
     buildTree(cache, opts, result);
