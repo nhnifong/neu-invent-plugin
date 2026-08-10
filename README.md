@@ -58,18 +58,49 @@ Note that the data was never the problem: the API already returns `can_build`
 on those rows, because the annotation is applied to every BOM queryset. The
 component simply does not render it.
 
+### Active build orders
+
+`Part.available_stock` has stock allocated to open build orders subtracted, so
+a reserved component reads as though it does not exist — and every assembly
+above it reads as unbuildable. That is the right answer for "can I start
+another build right now", and the wrong one for "do I own the parts for this",
+which is what you are asking when planning.
+
+So a part's supply is assembled from up to three sources:
+
+| Source | Field | Counted by default |
+| --- | --- | --- |
+| Free stock | `available` | always |
+| Reserved by an active build order | `allocated_builds` | yes |
+| Inbound on a purchase order | `on_order` | yes |
+
+What is **not** counted is `in_production` — the output an active build order
+has yet to deliver. Counting it as well would double count, because a build
+order's future output is exactly what its reserved inputs turn into. Reserved
+stock is the more useful of the two to count, since it is what blocks the plan;
+in-production quantities are surfaced as a notice and a card instead, so an
+order already covering the target is visible rather than silently netted away.
+
+The **Reserved** column shows which orders hold the stock, struck through when
+the toggle is excluding it, so the number is visibly ignored rather than
+missing.
+
 ### Controls
 
 - **Plan for N units** — recomputes the shortfall list for any target quantity.
 - **Count stock on order** — treat quantities already on a purchase order as
   though they were in stock. Off answers "can I build this today", on answers
   "do I need to order anything".
+- **Count stock reserved by build orders** — count stock that is physically
+  present but allocated to an active build order. Untick to see what can be
+  built without disturbing those orders.
 
 ### How the data gets there
 
 `bom_graph.build_graph()` walks the BOM once and serialises every reachable
-part with its stock position into the panel context (~60 KB / 128 parts for
-Stringman). All netting happens in the browser, so the quantity control is
+part with its stock position — including build order allocations, gathered in
+two bulk queries rather than per-part accessors — into the panel context
+(~69 KB / 126 parts for Stringman). All netting happens in the browser, so the quantity control is
 instant. This deliberately avoids `UrlsMixin`, which would require the global
 `ENABLE_PLUGINS_URL` setting to be turned on.
 
