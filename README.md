@@ -5,7 +5,7 @@ via docker compose in `~/nate-inventree`).
 
 ## What it does
 
-`NeuBuildToolsPlugin` (slug `neu-build-tools`) does two things:
+`NeuBuildToolsPlugin` (slug `neu-build-tools`) does three things:
 
 1. adds a **Build Planner** panel to assembly part pages, with a truthful
    multi-level "can build" figure and a shortfall list
