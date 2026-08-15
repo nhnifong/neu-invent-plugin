@@ -9,7 +9,9 @@ via docker compose in `~/nate-inventree`).
 
 1. adds a **Build Planner** panel to assembly part pages, with a truthful
    multi-level "can build" figure and a shortfall list
-2. makes **Complete Build Order** a one-click operation when build outputs are
+2. adds a **Quick Stock** panel to part pages, with a one-click "remove one
+   unit" button
+3. makes **Complete Build Order** a one-click operation when build outputs are
    still in production
 
 ## 1. Build Planner panel
@@ -107,7 +109,42 @@ instant. This deliberately avoids `UrlsMixin`, which would require the global
 The panel is plain DOM, not React, so it needs no build step — it is served
 straight from `static/bom_planner.js`.
 
-## 2. One-click build order completion
+## 2. Quick Stock panel
+
+A **Quick Stock** tab on every part page with a single button that removes one
+unit from stock, skipping the usual Remove Stock dialog. For when you have just
+taken a part off the shelf and want the count to follow.
+
+### Why it is not in the parts list row menu
+
+The natural home is the row action (vertical dots) menu on the parts list.
+That menu cannot be extended: `PartTable.tsx` hard-codes its `rowActions` to
+`RowEditAction` and `RowDuplicateAction`, and none of the seven plugin UI
+feature types the backend defines (`spotlight_action`, `dashboard`, `panel`,
+`template_editor`, `template_preview`, `navigation`, `primary_action`) apply to
+table rows. Only a frontend fork could add an entry there.
+
+### Which stock item it takes from
+
+A part may hold several stock items — 10 of them do here. The panel consumes
+the **oldest first** (FIFO by `creation_date`), skipping any whose *unallocated*
+quantity is below one, so stock already committed to a build order is not taken
+out from under it. The chosen item, its quantity and its location are named in
+the panel before you click, so the button is never a guess.
+
+The button is disabled, with an explanation, when the part has no stock or when
+every stock item is fully allocated.
+
+### Undo
+
+The removal posts to `/api/stock/remove/`; an **Undo** button appears
+afterwards and posts the unit back to the same stock item via
+`/api/stock/add/`. Both carry a note identifying them, so the part's stock
+tracking history shows what happened. Undo only covers the most recent removal
+in the current page view — reload and it is gone, though the tracking history
+still has it.
+
+## 3. One-click build order completion
 
 Stock InvenTree refuses to close a build order whose outputs are still in
 production: the dialog fails with
@@ -137,6 +174,7 @@ Settings → Plugins → NEU Build Tools:
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `ENABLE_BUILD_PLANNER` | on | Show the Build Planner panel on assembly part pages. |
+| `ENABLE_QUICK_STOCK` | on | Show the Quick Stock panel, with its one-click single-unit removal. |
 | `AUTO_COMPLETE_OUTPUTS` | on | Master switch for the build-completion patch. Turn it off to restore stock InvenTree behaviour exactly. |
 | `PRODUCE_REMAINING_QUANTITY` | on | Step 2 above. Turn it off to complete only the outputs that already exist, and allow orders to close short of their full quantity. |
 
