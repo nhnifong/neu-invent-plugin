@@ -5,7 +5,7 @@ via docker compose in `~/nate-inventree`).
 
 ## What it does
 
-`NeuBuildToolsPlugin` (slug `neu-build-tools`) does three things:
+`NeuBuildToolsPlugin` (slug `neu-build-tools`) does five things:
 
 1. adds a **Build Planner** panel to assembly part pages, with a truthful
    multi-level "can build" figure and a shortfall list
@@ -13,6 +13,10 @@ via docker compose in `~/nate-inventree`).
    unit" button
 3. makes **Complete Build Order** a one-click operation when build outputs are
    still in production
+4. adds a **Disassemble** button to assembly part pages, returning stock of the
+   assembly to its BOM components
+5. adds a **Print Plates** tab to the top bar, adding the stock from a saved 3D
+   printer plate in one click
 
 ## 1. Build Planner panel
 
@@ -177,6 +181,8 @@ Settings → Plugins → NEU Build Tools:
 | `ENABLE_QUICK_STOCK` | on | Show the Quick Stock panel, with its one-click single-unit removal. |
 | `AUTO_COMPLETE_OUTPUTS` | on | Master switch for the build-completion patch. Turn it off to restore stock InvenTree behaviour exactly. |
 | `PRODUCE_REMAINING_QUANTITY` | on | Step 2 above. Turn it off to complete only the outputs that already exist, and allow orders to close short of their full quantity. |
+| `ENABLE_DISASSEMBLE` | on | Show the Disassemble button on assembly part pages, and accept its requests. |
+| `ENABLE_PRINT_PLATES` | on | Show the Print Plates tab and panel, and accept their requests. |
 
 ### How it works (and the caveat)
 
@@ -214,6 +220,100 @@ Two consequences worth knowing:
 
 The patch is inert unless the plugin is active *and* the setting is on.
 
+## 4. Disassemble
+
+An orange **Disassemble** button in the header of any assembly part page with a
+BOM, for users with stock add and change permissions. It is the reverse of a
+build: choose a stock item and a number of units, adjust what actually came
+back, and the assembly leaves stock while its components return.
+
+### What it does
+
+- **One BOM level at a time.** A sub-assembly comes back as stock of that
+  sub-assembly, which can then be disassembled in turn.
+- **Whole units, from one stock item,** up to its unallocated quantity, so stock
+  committed to an order stays put. Serialized items and items with others
+  installed in them are refused.
+- **Every returned quantity is editable,** defaulting to BOM quantity x units,
+  so whatever did not survive can be reduced or set to zero. It cannot exceed
+  that default, which would create stock from nothing. Consumable lines default
+  to zero. Attrition and setup quantity are ignored, as they describe what the
+  original build lost.
+- **Components go back where that part is kept.** Each joins the oldest stock
+  item of that part which has a location, or the oldest with none. Items which
+  are batched, serialized, expired or not in OK condition are passed over. With
+  no such item, a new one is created in the part's default location, or failing
+  that the location of the item being disassembled. The dialog shows the
+  destination of every line before you commit.
+- **Trackable and virtual components are not returned.** The first would need
+  serial numbers and the second holds no stock. The dialog flags these lines,
+  and trackable ones have to be added by hand.
+
+Each stock change records a tracking note naming the disassembly. There is no
+Undo button, and a stock item taken to zero may be deleted, as with any removal.
+
+### How it works
+
+The button is a `primary_action` UI feature, and the operation goes through
+`ActionMixin` (`POST /api/action/`) to [disassemble.py](neu_invent_plugin/disassemble.py).
+It runs on the server so that it can be one transaction: a failure part-way
+leaves stock untouched. Doing it from the browser with `/api/stock/remove/` and
+`/api/stock/add/` could not promise that, and `UrlsMixin` would need
+`ENABLE_PLUGINS_URL`. The action endpoint itself only requires a login, so
+`disassemble.py` checks the stock roles itself.
+
+## 5. Print Plates
+
+A **Print Plates** tab in the top bar, for users with stock add and change
+permissions, opens a page with one card per saved plate. Each card lists what
+the plate prints and the current stock of those parts, above a **+1 plate**
+button. So from anywhere it is two clicks to record a finished plate: the tab,
+then the button. The box beside the button adds several at once.
+
+There is no confirmation. Each card has an **Undo** instead, which steps back
+through that plate's additions until the page is reloaded.
+
+### Making a plate
+
+**New plate**, then type a name and search for parts. It works from the keyboard
+alone: Enter adds the highlighted part and moves to its quantity, and Enter again
+returns to the search. **Edit** on a card changes or deletes a plate. Deleting a
+plate leaves stock as it is.
+
+### What it does
+
+- **Stock joins the item the part already has,** by the same rule as Disassemble:
+  the oldest usable stock item with a location, or the oldest with none, or
+  failing that a new one in the part's default location. Each change records a
+  tracking note naming the plate.
+- **All or nothing.** A plate is added in one transaction, and so is an Undo.
+- **Whole numbers only,** for both per-plate quantities and plate counts.
+- **Trackable, virtual and inactive parts cannot be on a plate.** If a part
+  becomes one of those, or is deleted, after the plate was saved, the card marks
+  it and the button is disabled until the plate is edited.
+- **Undo will not take stock since allocated to an order.** It refuses, and
+  changes nothing.
+
+### How it works
+
+Plugins cannot add frontend routes. But the `navigation` UI feature adds a top
+bar tab pointing at any URL, and the Manufacturing page hosts plugin panels
+without needing a particular object, so the "page" is a panel at
+`/web/manufacturing/index/neu-print-plates` with a tab linking to it. Opening it
+from the tab does not change what the Manufacturing tab opens by default.
+Viewing it needs the build order view role, as the Manufacturing page does.
+
+Plates are stored in the metadata of this plugin's `PluginConfig`, under
+`print_plates`. They are in database backups, but would be lost if the plugin's
+config row were deleted. A model of its own would need `AppMixin`, the global
+`ENABLE_PLUGINS_APP` setting and migrations. Parts are stored by pk, so renaming
+one does not affect its plates.
+
+It does not go through purchase orders, which would need a supplier part for
+every printed part, and an order created, issued and received per plate, to reach
+the same stock. Requests use the same `/api/action/` route as Disassemble. A
+plugin gets one action name, so both send `neu-build-tools` and name their `tool`.
+
 ## How it is installed
 
 The package directory is bind-mounted into the InvenTree plugin directory by
@@ -249,8 +349,8 @@ docker exec -w /home/inventree/src/backend/InvenTree inventree-server \
   integration** (`ENABLE_PLUGINS_INTERFACE`), which is off by default. It is
   currently on, and the Build Planner panel **requires** it — turning it off
   hides the panel. The build-completion patch is unaffected either way.
-- `ENABLE_PLUGINS_URL` is off, and nothing here needs it: the panel receives
-  its data through the panel context rather than a plugin URL.
+- `ENABLE_PLUGINS_URL` is off, and nothing here needs it: panels receive their
+  data through the panel context or `/api/action/` rather than a plugin URL.
 - `pyproject.toml` declares the `inventree_plugins` entry point, so the same
   code can instead be installed with pip (`pip install .`) if the bind-mount
   approach is later dropped.
