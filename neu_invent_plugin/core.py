@@ -9,7 +9,7 @@ import structlog
 from plugin import InvenTreePlugin
 from plugin.mixins import ActionMixin, SettingsMixin, UserInterfaceMixin
 
-from . import bom_graph, disassemble, patches, plates
+from . import bom_graph, disassemble, patches, plates, timeline
 from .version import PLUGIN_VERSION
 
 logger = structlog.get_logger('inventree')
@@ -19,6 +19,9 @@ PART_PAGE = re.compile(r'/part/(\d+)(?:/|$)')
 
 PRINT_PLATES_KEY = 'neu-print-plates'
 PRINT_PLATES_URL = f'/manufacturing/index/{PRINT_PLATES_KEY}'
+
+TIMELINE_KEY = 'neu-timeline'
+TIMELINE_URL = f'/manufacturing/index/{TIMELINE_KEY}'
 
 
 class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenTreePlugin):
@@ -39,6 +42,8 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
 
     A Print Plates page adds the stock from a saved printer plate in one click.
     See plates.py.
+
+    A Timeline page lists completed build orders by day. See timeline.py.
     """
 
     NAME = 'NeuBuildTools'
@@ -106,20 +111,39 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
             'default': True,
             'validator': bool,
         },
+        'ENABLE_TIMELINE': {
+            'name': _('Timeline page'),
+            'description': _(
+                'Show a Timeline tab in the top bar, listing completed build orders '
+                'by day with the part and quantity made'
+            ),
+            'default': True,
+            'validator': bool,
+        },
     }
 
     def get_ui_navigation_items(self, request, context, **kwargs):
-        """Add a top bar tab leading straight to the Print Plates panel."""
-        if not self._show_print_plates(request):
-            return []
+        """Add top bar tabs leading straight to this plugin's pages."""
+        items = []
 
-        return [
-            {
+        if self._show_print_plates(request):
+            items.append({
                 'key': PRINT_PLATES_KEY,
                 'title': _('Print Plates'),
                 'options': {'url': PRINT_PLATES_URL},
-            }
-        ]
+            })
+
+        if self._show_timeline(request):
+            items.append({
+                'key': TIMELINE_KEY,
+                'title': _('Timeline'),
+                'options': {'url': TIMELINE_URL},
+            })
+
+        return items
+
+    def _show_timeline(self, request) -> bool:
+        return self.get_setting('ENABLE_TIMELINE') and timeline.can_view(request.user)
 
     def _show_print_plates(self, request) -> bool:
         return self.get_setting('ENABLE_PRINT_PLATES') and disassemble.can_adjust_stock(
@@ -164,7 +188,7 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
         ]
 
     def get_response(self, user=None, data=None):
-        """Handle a request from the Disassemble dialog or the Print Plates page.
+        """Handle a request from the Disassemble dialog, Print Plates or Timeline.
 
         All of the work happens here rather than in perform_action. Core calls
         the two separately on this shared plugin instance, so there is no safe
@@ -182,6 +206,10 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
             setting = 'ENABLE_PRINT_PLATES'
             handler = lambda user, data: plates.handle(user, data, self.slug)
             expected_error = plates.PlateError
+        elif tool == 'timeline':
+            setting = 'ENABLE_TIMELINE'
+            handler = timeline.handle
+            expected_error = timeline.TimelineError
         else:
             return {**response, 'error': f'Unknown tool: {tool}'}
 
@@ -204,7 +232,7 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
         context = context or {}
 
         if context.get('target_model') == 'manufacturing':
-            return self._print_plates_panel(request)
+            return self._print_plates_panel(request) + self._timeline_panel(request)
 
         if context.get('target_model') != 'part':
             return []
@@ -244,6 +272,20 @@ class NeuBuildToolsPlugin(ActionMixin, SettingsMixin, UserInterfaceMixin, InvenT
                 'title': _('Print Plates'),
                 'icon': 'ti:printer:outline',
                 'source': self.plugin_static_file('print_plates.js:renderPrintPlates'),
+            }
+        ]
+
+    def _timeline_panel(self, request) -> list:
+        """The Timeline page, hosted on the Manufacturing page like Print Plates."""
+        if not self._show_timeline(request):
+            return []
+
+        return [
+            {
+                'key': TIMELINE_KEY,
+                'title': _('Timeline'),
+                'icon': 'ti:timeline:outline',
+                'source': self.plugin_static_file('timeline.js:renderTimeline'),
             }
         ]
 

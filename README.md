@@ -5,7 +5,7 @@ via docker compose in `~/nate-inventree`).
 
 ## What it does
 
-`NeuBuildToolsPlugin` (slug `neu-build-tools`) does five things:
+`NeuBuildToolsPlugin` (slug `neu-build-tools`) does six things:
 
 1. adds a **Build Planner** panel to assembly part pages, with a truthful
    multi-level "can build" figure and a shortfall list
@@ -17,6 +17,8 @@ via docker compose in `~/nate-inventree`).
    assembly to its BOM components
 5. adds a **Print Plates** tab to the top bar, adding the stock from a saved 3D
    printer plate in one click
+6. adds a **Timeline** tab to the top bar, listing completed build orders by
+   day with the part and quantity made
 
 ## 1. Build Planner panel
 
@@ -313,6 +315,54 @@ It does not go through purchase orders, which would need a supplier part for
 every printed part, and an order created, issued and received per plate, to reach
 the same stock. Requests use the same `/api/action/` route as Disassemble. A
 plugin gets one action name, so both send `neu-build-tools` and name their `tool`.
+
+## 6. Timeline
+
+A **Timeline** tab in the top bar, for users with the build order view role,
+opens a page charting completed build orders over time, above a list of them by
+day.
+
+- **The chart** has time across and quantity up. Each completed order is a bar
+  at the moment it completed, as tall as the quantity made. Orders too close
+  together to draw side by side at the current scale stack into one column,
+  oldest at the bottom, with a gap between orders. Hovering a bar shows the part,
+  quantity, order, who completed it and when; clicking opens the order.
+- **Colour**: every part in the selected range gets its own, however many there
+  are. Parts are ranked by units made, and each one's hue is a golden-angle step
+  (137.5°) round the wheel from the last, so each new hue lands in the widest gap
+  left by those before it. The largest parts, coming first, are the furthest
+  apart. Lightness cycles through three levels alongside, and colours are
+  OKLCH so every hue looks equally light. Past a dozen or so parts, neighbours
+  get hard to tell apart, especially with colour blindness; the tooltip always
+  names the part. Colours follow the date range, not the filter box, so
+  filtering never repaints the parts that remain.
+- **The list** shows every order in range, newest first, grouped by day: time,
+  part, quantity, order, title and user, with a dot in the part's chart colour.
+  An order closed short of its target says how many were ordered. Day headings
+  count orders and units; units are only summed for parts without a unit of
+  measure.
+- **Controls**: 7 days, 30 days (the default), 90 days or all, and a filter on
+  part name, IPN, order reference or title. Both act on chart and list alike.
+
+### When an order was completed
+
+`Build.completion_date` is a date only, which cannot place an order within its
+day. So each order also takes the time of its last `BUILD_OUTPUT_COMPLETED`
+stock tracking entry. Completing an order completes its remaining outputs
+(section 3), so that is when the order closed. An order with no such entry (its
+outputs since used up or deleted, or none built), or one whose last output was
+completed on an earlier day than the order, shows a dash for its time in the list
+and is drawn at noon on its completion day. Times and days are shown in the
+viewer's timezone; the server runs in UTC.
+
+### How it works
+
+The same as Print Plates: a panel at `/web/manufacturing/index/neu-timeline`
+with a top bar tab pointing at it. `timeline.py` sends every completed order in
+one reply through `/api/action/` with `tool: 'timeline'` (~70 KB for 303
+orders), so ranges and filtering need no round trip. It is fetched when the page
+opens, not computed whenever the Manufacturing page lists its panels. The chart
+is an inline SVG drawn by `static/timeline.js`, with no charting library.
 
 ## How it is installed
 
