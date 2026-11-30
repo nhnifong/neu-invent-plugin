@@ -1,7 +1,8 @@
 # neu-invent-plugin
 
-Build order tooling for the local InvenTree instance (InvenTree 1.4.1, running
-via docker compose in `~/nate-inventree`).
+Build order tooling for the local InvenTree instance (InvenTree 1.7.4, running
+via docker compose in `~/nate-inventree`). See [InvenTree version](#inventree-version)
+before changing the pinned version.
 
 ## What it does
 
@@ -348,7 +349,8 @@ day.
 
 `Build.completion_date` is a date only, which cannot place an order within its
 day. So each order also takes the time of its last `BUILD_OUTPUT_COMPLETED`
-stock tracking entry. Completing an order completes its remaining outputs
+stock tracking event (an `AuditLogEntry` on InvenTree 1.7+, a
+`StockItemTracking` row before that). Completing an order completes its remaining outputs
 (section 3), so that is when the order closed. An order with no such entry (its
 outputs since used up or deleted, or none built), or one whose last output was
 completed on an earlier day than the order, shows a dash for its time in the list
@@ -391,6 +393,29 @@ re-collect it after the restart — Caddy serves it from
 docker exec -w /home/inventree/src/backend/InvenTree inventree-server \
     python manage.py collectplugins
 ```
+
+## InvenTree version
+
+Pinned to **InvenTree 1.7.4** (`INVENTREE_TAG=1.7.4` in `~/nate-inventree/.env`).
+The pin is deliberate: the plugin reaches into InvenTree internals, so upgrade
+on purpose and re-check these first:
+
+- **`BuildCompleteSerializer`** — `patches.py` replaces its `accept_incomplete`
+  field and wraps `validate()` / `save()`. Unchanged between 1.4.1 and 1.7.4.
+- **`Build.complete_build_output()` / `create_build_output()`** — called by
+  `patches.py` with `status`, `location` and `notes` keyword arguments.
+- **Stock tracking** — 1.7 moved stock history into the audit log
+  (`audit.models.AuditLogEntry`, `event_type` = `StockHistoryCode`) and dropped
+  the `StockItemTracking` table. `timeline.py` and `disassemble.py` detect which
+  one is present, so the code still runs on 1.4.1.
+- **Python version** — the worker's `sitecustomize.py` mount in
+  `docker-compose.yml` hard-codes `python3.14`.
+
+Also worth knowing on 1.7: completing a build order sets its status to
+Complete from a background task, so the worker must be running. The plugin
+package is imported as `plugins.neu_invent_plugin`, not `neu_invent_plugin`.
+
+Upgrade history: 1.4.1 → 1.7.4 on 2026-11-30.
 
 ## Notes
 

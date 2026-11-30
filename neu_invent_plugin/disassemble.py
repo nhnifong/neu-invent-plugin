@@ -253,14 +253,19 @@ def return_to_stock(sub_part, quantity, source_location, user, note) -> dict:
             location=sub_part.get_default_location() or source_location,
             status=StockStatus.OK.value,
         )
-        target.save(add_note=False)
-        target.add_tracking_entry(
-            StockHistoryCode.CREATED,
-            user,
-            notes=note,
-            deltas={'quantity': float(quantity)},
-            location=target.location,
-        )
+        tracking = {
+            'notes': note,
+            'deltas': {'quantity': float(quantity)},
+            'location': target.location,
+        }
+
+        if hasattr(target, 'tracking_event'):
+            # InvenTree 1.7+: the save and the event become one audit log entry
+            with target.tracking_event(StockHistoryCode.CREATED, user, **tracking):
+                target.save(add_note=False)
+        else:
+            target.save(add_note=False)
+            target.add_tracking_entry(StockHistoryCode.CREATED, user, **tracking)
 
     return {
         'sub_part': sub_part.pk,
